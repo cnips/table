@@ -51,6 +51,32 @@ type Config struct {
 	HTTPClient *http.Client
 }
 
+// RowError explains why one row was rejected.
+type RowError struct {
+	Row     int    `json:"row"` // zero-based index in the slice passed to Insert/BulkInsert
+	Field   string `json:"field,omitempty"`
+	Code    string `json:"code"` // SCHEMA_INVALID, DUPLICATE_KEY, DOCUMENT_TOO_LARGE, ...
+	Message string `json:"message"`
+}
+
+// BulkInsertError is returned when table-srv could not store every row.
+// Rows not listed in Failed were stored (Inserted > 0 means a partial success).
+type BulkInsertError struct {
+	Total      int
+	Inserted   int
+	FailedRows int
+	Failed     []RowError
+}
+
+func (e *BulkInsertError) Error() string {
+	msg := fmt.Sprintf("%d of %d row(s) inserted; %d row(s) failed", e.Inserted, e.Total, e.FailedRows)
+	if len(e.Failed) > 0 {
+		f := e.Failed[0]
+		msg += fmt.Sprintf(" (first: row %d [%s] %s: %s)", f.Row, f.Field, f.Code, f.Message)
+	}
+	return msg
+}
+
 // NewCnipsTableAccessor creates a new CnipsTableAccessor instance.
 // The parameter baseURL is the base URL of the CNIPS instance and it is mandatory.
 // The parameter apiKey is the API key that can be created in the CNIPS instance and it is mandatory.
@@ -163,6 +189,34 @@ func (t *CnipsTableAccessor[T]) handleResponse(resp *http.Response, expectedStat
 	return nil
 }
 
+func (t *CnipsTableAccessor[T]) handleInsertResponse(resp *http.Response) error {
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	// Best effort. An older table-srv sends a bare array or an empty body, so a parse error
+	// just falls through to the status-code check below.
+	var env struct {
+		Data struct {
+			Total      int        `json:"total"`
+			Inserted   int        `json:"inserted"`
+			FailedRows int        `json:"failedRows"`
+			Failed     []RowError `json:"failed"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &env) == nil && len(env.Data.Failed) > 0 {
+		return &BulkInsertError{
+			Total: env.Data.Total, Inserted: env.Data.Inserted,
+			FailedRows: env.Data.FailedRows, Failed: env.Data.Failed,
+		}
+	}
+
+	resp.Body = io.NopCloser(bytes.NewReader(body)) // let the existing status handling run
+	return t.handleResponse(resp, http.StatusCreated, http.StatusOK)
+}
+
 // Insert inserts a new record into the specified table.
 // The data is wrapped in an array as the server expects []map[string]interface{}.
 func (t *CnipsTableAccessor[T]) Insert(ctx context.Context, tableId string, data *T) error {
@@ -186,7 +240,7 @@ func (t *CnipsTableAccessor[T]) Insert(ctx context.Context, tableId string, data
 		return err
 	}
 
-	return t.handleResponse(resp, http.StatusCreated, http.StatusOK)
+	return t.handleInsertResponse(resp)
 }
 
 // BulkInsert inserts multiple records into the specified table.
@@ -211,7 +265,7 @@ func (t *CnipsTableAccessor[T]) BulkInsert(ctx context.Context, tableId string, 
 		return err
 	}
 
-	return t.handleResponse(resp, http.StatusCreated, http.StatusOK)
+	return t.handleInsertResponse(resp)
 }
 
 // Find retrieves records from the specified table matching the query.

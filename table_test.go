@@ -3,6 +3,7 @@ package table
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -200,6 +201,124 @@ func TestHandleResponse(t *testing.T) {
 	})
 }
 
+func TestHandleInsertResponse(t *testing.T) {
+	accessor := NewCnipsTableAccessor[TestData]("https://example.com", "api-key")
+
+	t.Run("PartialSuccess", func(t *testing.T) {
+		body := `{"success":true,"data":{"total":3,"inserted":2,"failedRows":1,"failed":[{"row":1,"field":"email","code":"DUPLICATE_KEY","message":"duplicate email"}]}}`
+		resp := &http.Response{
+			StatusCode: http.StatusCreated,
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		err := accessor.handleInsertResponse(resp)
+		var bie *BulkInsertError
+		if !errors.As(err, &bie) {
+			t.Fatalf("expected BulkInsertError, got %v", err)
+		}
+		if bie.Total != 3 || bie.Inserted != 2 || bie.FailedRows != 1 {
+			t.Errorf("unexpected counts: %+v", bie)
+		}
+		if len(bie.Failed) != 1 || bie.Failed[0].Row != 1 || bie.Failed[0].Code != "DUPLICATE_KEY" {
+			t.Errorf("unexpected failed: %+v", bie.Failed)
+		}
+	})
+
+	t.Run("AllFailedValidation", func(t *testing.T) {
+		body := `{"success":true,"data":{"total":2,"inserted":0,"failedRows":2,"failed":[{"row":0,"code":"SCHEMA_INVALID","message":"bad"},{"row":1,"code":"SCHEMA_INVALID","message":"bad"}]}}`
+		resp := &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		err := accessor.handleInsertResponse(resp)
+		var bie *BulkInsertError
+		if !errors.As(err, &bie) {
+			t.Fatalf("expected BulkInsertError, got %v", err)
+		}
+		if bie.Inserted != 0 || bie.FailedRows != 2 {
+			t.Errorf("unexpected counts: %+v", bie)
+		}
+	})
+
+	t.Run("AllDuplicates", func(t *testing.T) {
+		body := `{"success":true,"data":{"total":1,"inserted":0,"failedRows":1,"failed":[{"row":0,"field":"id","code":"DUPLICATE_KEY","message":"duplicate"}]}}`
+		resp := &http.Response{
+			StatusCode: http.StatusConflict,
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		err := accessor.handleInsertResponse(resp)
+		var bie *BulkInsertError
+		if !errors.As(err, &bie) {
+			t.Fatalf("expected BulkInsertError, got %v", err)
+		}
+		if bie.Inserted != 0 || bie.Failed[0].Code != "DUPLICATE_KEY" {
+			t.Errorf("unexpected: %+v", bie)
+		}
+	})
+
+	t.Run("FullSuccessNewBody", func(t *testing.T) {
+		body := `{"success":true,"data":{"total":1,"inserted":1,"failedRows":0,"list":[{"_id":"1"}],"failed":[]}}`
+		resp := &http.Response{
+			StatusCode: http.StatusCreated,
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		if err := accessor.handleInsertResponse(resp); err != nil {
+			t.Fatalf("expected nil, got %v", err)
+		}
+	})
+
+	t.Run("LegacyBareArray", func(t *testing.T) {
+		body := `{"success":true,"data":[{"_id":"1"},{"_id":"2"}]}`
+		resp := &http.Response{
+			StatusCode: http.StatusCreated,
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		if err := accessor.handleInsertResponse(resp); err != nil {
+			t.Fatalf("expected nil for legacy body, got %v", err)
+		}
+	})
+
+	t.Run("NonRowErrorEnvelope", func(t *testing.T) {
+		body := `{"success":false,"error":{"code":"UNAUTHORIZED","message":"bad key"}}`
+		resp := &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		err := accessor.handleInsertResponse(resp)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		var bie *BulkInsertError
+		if errors.As(err, &bie) {
+			t.Fatalf("did not expect BulkInsertError, got %+v", bie)
+		}
+		if !strings.Contains(err.Error(), "unexpected status code 401") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("BodyReadError", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusCreated,
+			Body:       &errorReaderCloser{},
+		}
+		err := accessor.handleInsertResponse(resp)
+		if err == nil {
+			t.Fatal("expected body read error")
+		}
+	})
+
+	t.Run("ErrorMessageIncludesFirstFailure", func(t *testing.T) {
+		bie := &BulkInsertError{
+			Total: 2, Inserted: 1, FailedRows: 1,
+			Failed: []RowError{{Row: 0, Field: "name", Code: "SCHEMA_INVALID", Message: "required"}},
+		}
+		got := bie.Error()
+		if !strings.Contains(got, "1 of 2 row(s) inserted") || !strings.Contains(got, "SCHEMA_INVALID") {
+			t.Errorf("unexpected Error(): %s", got)
+		}
+	})
+}
+
 type errorReaderCloser struct{}
 
 func (e *errorReaderCloser) Read(p []byte) (n int, err error) {
@@ -316,6 +435,24 @@ func TestInsert(t *testing.T) {
 			t.Fatal("expected error for network failure")
 		}
 	})
+
+	t.Run("DuplicateKeyConflict", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"success":true,"data":{"total":1,"inserted":0,"failedRows":1,"failed":[{"row":0,"field":"id","code":"DUPLICATE_KEY","message":"duplicate id"}]}}`))
+		}))
+		defer server.Close()
+
+		accessor := NewCnipsTableAccessor[TestData](server.URL, "api-key")
+		err := accessor.Insert(context.Background(), "table1", &TestData{ID: 1, Name: "test"})
+		var bie *BulkInsertError
+		if !errors.As(err, &bie) {
+			t.Fatalf("expected BulkInsertError, got %v", err)
+		}
+		if bie.Total != 1 || bie.Inserted != 0 || bie.Failed[0].Code != "DUPLICATE_KEY" {
+			t.Errorf("unexpected: %+v", bie)
+		}
+	})
 }
 
 func TestBulkInsert(t *testing.T) {
@@ -418,6 +555,62 @@ func TestBulkInsert(t *testing.T) {
 		err := accessor.BulkInsert(ctx, "table1", data)
 		if err == nil {
 			t.Fatal("expected error for network failure")
+		}
+	})
+
+	t.Run("PartialSuccess", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"success":true,"data":{"total":3,"inserted":2,"failedRows":1,"failed":[{"row":1,"field":"email","code":"DUPLICATE_KEY","message":"duplicate email"}]}}`))
+		}))
+		defer server.Close()
+
+		accessor := NewCnipsTableAccessor[TestData](server.URL, "api-key")
+		err := accessor.BulkInsert(context.Background(), "table1", []TestData{
+			{ID: 1, Name: "a"}, {ID: 2, Name: "b"}, {ID: 3, Name: "c"},
+		})
+		var bie *BulkInsertError
+		if !errors.As(err, &bie) {
+			t.Fatalf("expected BulkInsertError, got %v", err)
+		}
+		if bie.Inserted != 2 || bie.FailedRows != 1 || bie.Failed[0].Row != 1 {
+			t.Errorf("unexpected: %+v", bie)
+		}
+	})
+
+	t.Run("AllFailedValidation", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"success":true,"data":{"total":2,"inserted":0,"failedRows":2,"failed":[{"row":0,"code":"SCHEMA_INVALID","message":"bad"},{"row":1,"code":"SCHEMA_INVALID","message":"bad"}]}}`))
+		}))
+		defer server.Close()
+
+		accessor := NewCnipsTableAccessor[TestData](server.URL, "api-key")
+		err := accessor.BulkInsert(context.Background(), "table1", []TestData{
+			{ID: 1, Name: "a"}, {ID: 2, Name: "b"},
+		})
+		var bie *BulkInsertError
+		if !errors.As(err, &bie) {
+			t.Fatalf("expected BulkInsertError, got %v", err)
+		}
+		if bie.Inserted != 0 || bie.FailedRows != 2 {
+			t.Errorf("unexpected: %+v", bie)
+		}
+	})
+
+	t.Run("SuccessWithNewBody", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"success":true,"data":{"total":2,"inserted":2,"failedRows":0,"list":[{"_id":"1"},{"_id":"2"}]}}`))
+		}))
+		defer server.Close()
+
+		accessor := NewCnipsTableAccessor[TestData](server.URL, "api-key")
+		err := accessor.BulkInsert(context.Background(), "table1", []TestData{
+			{ID: 1, Name: "a"}, {ID: 2, Name: "b"},
+		})
+		if err != nil {
+			t.Fatalf("expected nil, got %v", err)
 		}
 	})
 }
